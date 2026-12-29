@@ -1,0 +1,8 @@
+.git
+workspace
+.venv
+__pycache__
+*.xlsx
+*.xlsm
+*.zip
+.env

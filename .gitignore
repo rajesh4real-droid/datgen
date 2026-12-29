@@ -1,0 +1,7 @@
+workspace/
+.venv/
+__pycache__/
+*.xlsm
+*.xlsx
+*.zip
+.env
