@@ -7,7 +7,7 @@ from threading import RLock
 import json, shutil, uuid, zipfile, os, time, base64, hmac
 from urllib.parse import urlsplit, quote, unquote
 from engine import *
-from automap import automatic, read_index, register_templates, auto_allocate
+from automap import automatic, read_index, register_templates, auto_allocate, canonical_key, alias_values
 from storage import Store, Missing, Conflict
 BASE=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('DATASHEET_DATA',str(BASE/'workspace'))).resolve();DATA.mkdir(parents=True,exist_ok=True)
@@ -48,6 +48,7 @@ else:
  CONNECTION_URL=''
 store=Store(DATA,CONNECTION_URL)
 MAX_FILE=35*1024*1024;MAX_ARCHIVE=65*1024*1024
+MASTER_ID="00000000000000000000000000000001"
 def classify_database_error(exc):
  # Inspect locally but never echo exception strings; libpq/driver errors may
  # include server details, URI parameters or credentials.
@@ -207,18 +208,27 @@ def new_state(body):
 @app.get('/api/projects')
 def projects():
  storage_ready()
- try:return {'projects':store.list(),'storage':store.mode}
+ try:return {'projects':[r for r in store.list() if r['id']!=MASTER_ID],'storage':store.mode}
  except Exception as e:fail(e)
 @app.post('/api/projects')
 def create_project(body:dict):
  storage_ready()
  try:
-  st,blobs=new_state(body);pid=store.create(st,blobs);return {'id':pid}
+  st,blobs=new_state(body)
+  if body.get('use_master') and not body.get('demo'):
+   with lock:
+    master=master_state()
+    copy_master_config(master,st)
+    pid=store.copy(MASTER_ID,check(st),True)
+  else:pid=store.create(st,blobs)
+  return {'id':pid}
  except Exception as e:fail(e)
 @app.post('/api/projects/{pid}/archive')
 def archive_project(body:dict,ctx:Workspace=Depends(workspace)):
  try:
-  with lock:store.archive(ctx.pid,body.get('archived',True))
+  with lock:
+   if ctx.pid==MASTER_ID:raise ValueError('The master library cannot be archived.')
+   store.archive(ctx.pid,body.get('archived',True))
   return {'ok':True}
  except Exception as e:fail(e)
 @app.post('/api/projects/{pid}/duplicate')
@@ -228,6 +238,7 @@ def duplicate_project(body:dict,ctx:Workspace=Depends(workspace)):
   name=s(body.get('name'))
   if not name:raise ValueError('Enter the new project name')
   if only:
+   st['template_history']={}
    st['index']=[];st['allocations']=[];st['process']=[];st['parameters']=[];st['overrides']={};st['index_info']={};st['custom_index']=False;st['explicit_allocations']=False;st['files']={};st['custom_templates']=bool(st['registry']);st['auto_report']=[]
    was_sample=any(t['file']=='sample.xlsx' for t in st['registry']);st['registry']=[t for t in st['registry'] if t['file']!='sample.xlsx'];st['mappings']=[] if was_sample else st['mappings'];st['project']={k:'' for k in st['project']};st['project'].update(Rev='0',IssueStatus='FOR REVIEW')
   st['project'].update(ProjectName=name,ProjNoCfg=s(body.get('number')) or st['project'].get('ProjNoCfg',''))
@@ -293,6 +304,7 @@ def sample_file(kind:str,ctx:Workspace=Depends(workspace)):
  keys=list(rr[0]);tabfile(p,keys,[[r.get(k,'') for k in keys] for r in rr]);return FileResponse(p,filename=p.name,background=BackgroundTask(shutil.rmtree,tmp,ignore_errors=True))
 @app.post('/api/p/{pid}/reset')
 def reset(body:dict,ctx:Workspace=Depends(workspace)):
+ if ctx.pid==MASTER_ID:raise HTTPException(400,'Demo data cannot replace the master library.')
  with lock:
   st,blobs=new_state({'demo':True});st['_version']=body.get('_version');ctx.check(st,pending='sample.xlsx');return ctx.save(st,blobs)
 @app.post('/api/p/{pid}/legacy')
@@ -317,7 +329,13 @@ async def imp(kind:str=Form(...),file:UploadFile=File(...),sheet:str=Form(''),sc
     legacy_sheets={'Instrument_Index','Process_Datasheet','Additional_Parameters','Multi_Tag_List','Field_Mapping','Template_Map','Template_Registry','Schedule_Fields','Control'}
     if kind=='templates' and not sheet and legacy_sheets<=set(w.sheetnames):
      old=import_legacy(p,ctx.files);st['registry']=old['registry'];st['mappings']=old['mappings'];st['labels']=old['labels'];st['legacy']=True;st['custom_templates']=True
-    else:register_templates(st,w,name,kind,sheet,file.filename,scope,type_name)
+    else:
+     before=deepcopy(st['registry'])
+     register_templates(st,w,name,kind,sheet,file.filename,scope,type_name)
+     after={t['key']:t for t in st['registry']}
+     for previous in before:
+      if previous['key'] in after and after[previous['key']]['file']!=previous['file']:
+       archive_template_revision(st,previous)
     if kind in ('cover','notes','divider','items','taglist'):st['options']['tags' if kind=='taglist' else kind]=True
     automatic(st,ctx.files,reallocate=not st.get('explicit_allocations'))
    elif kind=='mapping':
@@ -420,8 +438,9 @@ def download_source(name:str,ctx:Workspace=Depends(workspace)):
  try:
   if name!=Path(name).name or Path(name).suffix.lower() not in ('.xlsx','.xlsm'):raise ValueError('Invalid source file')
   result=store.blob(ctx.pid,'source',name)
+  original=next((r['meta'].get('original') for r in store.names(ctx.pid,'source') if r['name']==name),None) or name
   from urllib.parse import quote
-  return Response(result,media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name)})
+  return Response(result,media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(original,safe='')})
  except Exception as e:fail(e)
 @app.get('/api/p/{pid}/history')
 def history(ctx:Workspace=Depends(workspace)):
@@ -434,6 +453,173 @@ def delete_run(run:str,ctx:Workspace=Depends(workspace)):
   if not re.fullmatch(r'[0-9-]+[a-f0-9]{6}',run):raise ValueError('Invalid run')
   store.delete_run(ctx.pid,run+'.zip');return {'ok':True}
  except Exception as e:fail(e)
+
+# V5: the master is a reserved durable workspace. Existing V4 tables and backups
+# are unchanged. Projects receive independent copies, never live master pointers.
+def master_state():
+ try:return store.get(MASTER_ID)
+ except Missing:
+  st,blobs=new_state({'name':'Master template library'})
+  store.create(st,blobs,pid=MASTER_ID)
+  return store.get(MASTER_ID)
+
+def copy_master_config(master,st):
+ st['registry']=deepcopy([t for t in master['registry'] if t['file']!='sample.xlsx'])
+ st['mappings']=deepcopy(master['mappings'])
+ st['labels']=deepcopy(master.get('labels',{}))
+ st['type_options']=deepcopy(master.get('type_options',{}))
+ st['custom_templates']=bool(st['registry'])
+ st['template_history']={}
+ for k,v in master['options'].items():
+  if k not in ('output','combined','formats','mode'):st['options'][k]=deepcopy(v)
+
+@app.post('/api/master')
+def open_master(body:dict):
+ storage_ready()
+ try:
+  with lock:master_state()
+  return {'id':MASTER_ID}
+ except Exception as e:fail(e)
+
+def copy_missing_templates(source_id,source,ctx,st):
+ existing={t['key'].upper() for t in st['registry']}
+ added=[deepcopy(t) for t in source['registry'] if t['key'].upper() not in existing and t['file']!='sample.xlsx']
+ if not added:return st,0
+ blobs=[];pending=[]
+ try:
+  for n in {t['file'] for t in added}:
+   data=store.blob(source_id,'source',n)
+   new=uuid.uuid4().hex+'_'+safe(Path(n).stem)[:80]+Path(n).suffix
+   (ctx.files/new).write_bytes(data);pending.append(new)
+   blobs.append(('source',new,data,{'original':next(t.get('original_filename',n) for t in added if t['file']==n),'kind':'Imported template'}))
+   for t in added:
+    if t['file']==n:t['file']=new
+  st['registry'].extend(added);st['custom_templates']=True
+  addedkeys={t['key'].upper() for t in added}
+  mapkeys={(s(m.get('scope')).upper(),norm(m.get('token'))) for m in st['mappings']}
+  for m in source['mappings']:
+   k=(s(m.get('scope')).upper(),norm(m.get('token')))
+   if k not in mapkeys and (not k[0] or k[0] in addedkeys):
+    st['mappings'].append(deepcopy(m));mapkeys.add(k)
+  for key,opts in source.get('type_options',{}).items():
+   if key.upper() in addedkeys:st.setdefault('type_options',{}).setdefault(key,deepcopy(opts))
+  for key,label in source.get('labels',{}).items():st.setdefault('labels',{}).setdefault(key,label)
+  automatic(st,ctx.files,reallocate=not st.get('explicit_allocations'))
+  check(st)
+  return ctx.save(st,blobs),len(added)
+ except Exception:
+  for name in pending:(ctx.files/name).unlink(missing_ok=True)
+  raise
+
+@app.post('/api/p/{pid}/master-import')
+def master_import(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   if ctx.pid==MASTER_ID:raise ValueError('Already in master library.')
+   st=ctx.check(body['state']);master=master_state()
+   return copy_missing_templates(MASTER_ID,master,ctx,st)[0]
+ except Exception as e:fail(e)
+
+@app.post('/api/p/{pid}/publish-master')
+def publish_master(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   if ctx.pid==MASTER_ID:raise ValueError('Already in master library.')
+   source=ctx.check(body['state'])
+   master_state();target=Workspace(MASTER_ID);st=target.state()
+   target.hydrate(st)
+   _,count=copy_missing_templates(ctx.pid,source,target,st)
+   return {'added':count}
+ except Exception as e:fail(e)
+
+def archive_template_revision(st,t):
+ key=t['key'];history=st.setdefault('template_history',{}).setdefault(key,[])
+ snapshot={'id':uuid.uuid4().hex,'date':datetime.utcnow().isoformat(timespec='seconds')+'Z','template':deepcopy(t),'mappings':[deepcopy(m) for m in st['mappings'] if s(m.get('scope')).upper()==key.upper()], 'type_options':deepcopy(st.get('type_options',{}).get(key,{}))}
+ if len(history)>=100:raise ValueError('Template revision limit (100). Back up the project before replacing more revisions.')
+ history.append(snapshot)
+
+@app.get('/api/p/{pid}/template-history')
+def template_history(ctx:Workspace=Depends(workspace)):
+ st=ctx.state();return {'active':st['registry'],'history':st.get('template_history',{})}
+
+@app.post('/api/p/{pid}/template-restore')
+def template_restore(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   st=ctx.check(body['state']);key=s(body.get('key'))
+   revision=next((r for r in st.get('template_history',{}).get(key,[]) if r['id']==body.get('revision')),None)
+   if not revision:raise Missing('Template revision not found')
+   old=next((t for t in st['registry'] if t['key']==key),None)
+   if old:archive_template_revision(st,old)
+   source=deepcopy(revision['template'])
+   ctx.source(source['file'])
+   st['registry']=[t for t in st['registry'] if t['key']!=key]+[source]
+   st['mappings']=[m for m in st['mappings'] if s(m.get('scope')).upper()!=key.upper()]+deepcopy(revision.get('mappings',[]))
+   if not key.startswith('_'):st.setdefault('type_options',{})[key]=deepcopy(revision.get('type_options',{}))
+   automatic(st,ctx.files,reallocate=not st.get('explicit_allocations'))
+   return ctx.save(ctx.check(st))
+ except Exception as e:fail(e)
+
+@app.post('/api/p/{pid}/template-preview')
+def source_preview(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  st=ctx.state();t=next((t for t in st['registry'] if t['key']==body.get('key')),None)
+  if body.get('revision'):
+   r=next((r for r in st.get('template_history',{}).get(body.get('key'),[]) if r['id']==body['revision']),None)
+   t=r['template'] if r else None
+  if not t:raise Missing('Template not found')
+  ws=workbook(ctx.source(t['file']),True)[t['sheet']]
+  rows=[]
+  # Simplified safe browser preview; original downloaded workbook is unchanged.
+  merged={};skip=set()
+  for m in ws.merged_cells.ranges:
+   if m.min_row>160 or m.min_col>90:continue
+   merged[(m.min_row,m.min_col)]=[min(m.max_row,160)-m.min_row+1,min(m.max_col,90)-m.min_col+1]
+   skip.update((r,c) for r in range(m.min_row,min(m.max_row,160)+1) for c in range(m.min_col,min(m.max_col,90)+1) if (r,c)!=(m.min_row,m.min_col))
+  for r in range(1,min(ws.max_row,160)+1):
+   row=[]
+   for n in range(1,min(ws.max_column,90)+1):
+    if (r,n) in skip:continue
+    c=ws.cell(r,n);fc=c.font.color;bg=c.fill.fgColor
+    row.append(dict(value=s(c.value),span=merged.get((r,n),[1,1]),bold=c.font.bold,fg='#'+fc.rgb[-6:] if fc and fc.type=='rgb' else '',bg='#'+bg.rgb[-6:] if c.fill.patternType=='solid' and bg.type=='rgb' else '',align=c.alignment.horizontal or 'left'))
+   rows.append(row)
+  return {'sheet':ws.title,'rows':rows,'truncated':ws.max_row>160 or ws.max_column>90}
+ except Exception as e:fail(e)
+
+# Standard index uses canonical field names and preserves unrecognized columns.
+# Alias columns with different source values are retained as Original: <header>.
+INDEX_FIELDS=['TagNo','DeviceType','InstrumentType','Service','SystemAcronym','Location','EquipmentNo','EquipmentDescription','ControlLoopNumber','AlphaCharacter','LineNo','LineSize','PIDNo','FluidName','FluidState','MinPressure','OperatingPressure','MaxPressure','MinTemp','OperatingTemp','MaxTemp','RangeLow','RangeHigh','DocumentNo','Rev','Notes']
+INDEX_ALIASES={'TagNo':'Tag Number','DeviceType':'Device Type','InstrumentType':'Instrument Description','Service':'Service','SystemAcronym':'System Acronym','Location':'Location','EquipmentNo':'Equipment Number','EquipmentDescription':'Equipment Description','ControlLoopNumber':'Control Loop Number','AlphaCharacter':'Alpha Character','LineNo':'Line Number','LineSize':'Line Size','PIDNo':'P&ID No.','FluidName':'Process Fluid','FluidState':'Fluid State','MinPressure':'Min Pressure','OperatingPressure':'Operating Pressure','MaxPressure':'Max Pressure','MinTemp':'Min Temperature','OperatingTemp':'Operating Temperature','MaxTemp':'Max Temperature','RangeLow':'Range Low','RangeHigh':'Range High','DocumentNo':'Datasheet No.','Rev':'Revision','Notes':'Remarks'}
+def standard_index(rows):
+ canonical={norm(k):k for k in INDEX_FIELDS}
+ normalized=[alias_values(r) for r in rows]
+ extra=[];headers=list(dict.fromkeys(h for r in rows for h in r))
+ used={norm(x) for x in INDEX_ALIASES.values()}
+ from automap import canonical as canonical_label
+ for h in headers:
+  k=canonical_key(h)
+  # Preserve unit-labelled columns as-is; unitless canonical values cannot
+  # replace the actual unit-labelled engineering inputs.
+  if k in canonical and not canonical_label(h)[1] and all(blank(r.get(h)) or s(r.get(h))==s(v.get(k,'')) for r,v in zip(rows,normalized)):continue
+  name=h
+  if (k in canonical and not canonical_label(h)[1]) or norm(name) in used:name='Original: '+h
+  while norm(name) in used:name='Original: '+name
+  used.add(norm(name));extra.append((h,name))
+ out=[INDEX_ALIASES[k] for k in INDEX_FIELDS]+[n for _,n in extra]
+ data=[[v.get(norm(k),'') if not any(canonical_key(h)==norm(k) and canonical_label(h)[1] and not blank(r.get(h)) for h in r) else (next((r[h] for h in r if norm(h)==norm(k) and not blank(r[h])),'')) for k in INDEX_FIELDS]+[r.get(h,'') for h,_ in extra] for r,v in zip(rows,normalized)]
+ return out,data
+
+@app.get('/api/p/{pid}/index-export/{mode}')
+def export_index(mode:str,ctx:Workspace=Depends(workspace)):
+ try:
+  if mode not in ('blank','current'):raise ValueError('Invalid index export type')
+  rows=[] if mode=='blank' else ctx.state()['index']
+  heads,data=standard_index(rows)
+  tmp=Path(tempfile.mkdtemp(prefix='dsindex-'));p=tmp/('DatGen_Standard_Index.xlsx' if mode=='blank' else 'DatGen_Instrument_Index.xlsx')
+  tabfile(p,heads,data)
+  return FileResponse(p,filename=p.name,background=BackgroundTask(shutil.rmtree,tmp,ignore_errors=True))
+ except Exception as e:fail(e)
+
 app.mount('/',StaticFiles(directory=BASE/'static',html=True),name='static')
 if __name__=='__main__':
  import uvicorn

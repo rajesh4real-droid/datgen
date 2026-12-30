@@ -1,4 +1,6 @@
-"""Conservative automatic mapping. Never guesses an engineering value or overwrites a constant."""
+"""V4.2 mapping correction: differential pressure aliases and native index references.
+Conservative automatic mapping. Never guesses an engineering value or overwrites a constant.
+"""
 from collections import defaultdict, Counter
 from pathlib import Path
 import re,zipfile
@@ -20,7 +22,7 @@ ALIASES={
 'GeneralNotes':['General Notes'],
 'Location':['System Desc','System Description','Instrument Location','Area','Plant Area'],
 'EquipmentNo':['Equipment Acronym','Equipment Number','Equipment Tag','Equipment ID','Equipment Number/ Equipment Dia.'],
-'PIDNo':['PFD','PFD Drawing','P&ID','P&ID No','P&ID Number','P&ID Drawing','PID','PID Number'],
+'PIDNo':['Drawing Number','Drawing No','PFD','PFD Drawing','P&ID','P&ID No','P&ID Number','P&ID Drawing','PID','PID Number'],
 'DocumentNo':['Datasheet No','Data Sheet No','Datasheet Number','Data Sheet Number','Document','Doc No','Document Number'],
 'Rev':['Revision','Revision No','Rev No','Revision Number'],
 'ProjectName':['Project','Project Name','Project Title'],
@@ -168,10 +170,10 @@ def read_index(w,sheet=''):
 
 TYPE_NAMES={'PT':'Pressure Transmitter','DPT':'Differential Pressure Transmitter','PDT':'Differential Pressure Transmitter','PG':'Pressure Gauge','PS':'Pressure Switch','TT':'Temperature Transmitter','TE':'Temperature Element','RTD':'Resistance Temperature Detector','TW':'Thermowell','TG':'Temperature Gauge','TS':'Temperature Switch','FT':'Flow Meter','FT-MAG':'Magnetic Flow Meter','FT-US':'Ultrasonic Flow Meter','FT-VORTEX':'Vortex Flow Meter','FT-CORIOLIS':'Coriolis Flow Meter','FT-DP':'Differential Pressure Flow Meter','FS':'Flow Switch','CV':'Control Valve','XV':'On/Off Valve','BV':'Butterfly Valve','LT':'Level Transmitter','LT-RADAR':'Radar Level Transmitter','LS':'Level Switch','LG':'Level Gauge','AI':'Analyzer','PSV':'Pressure Safety Valve','PSE':'Rupture Disk'}
 TYPE_PATTERNS=[
- ('FT-MAG',r'magnetic|electromagnetic|mag\s*flow'),('FT-US',r'ultrasonic.*flow|flow.*ultrasonic'),('FT-VORTEX',r'vortex'),('FT-CORIOLIS',r'coriolis'),('FT-DP',r'differential pressure.*flow|orifice.*flow'),('DPT',r'differential pressure (transmitter|sensor)|dp transmitter'),('PT',r'pressure (transmitter|sensor)'),('PG',r'pressure gauge'),('PS',r'pressure switch'),('TT',r'temperature transmitter'),('RTD',r'\brtd\b|resistance temperature'),('TE',r'temperature element|temperature sensor'),('TW',r'thermowell'),('TG',r'temperature gauge'),('TS',r'temperature switch'),('FT',r'flow (meter|transmitter)|flowmeter'),('FS',r'flow switch'),('CV',r'control valve|modulating valve'),('XV',r'on\s*off valve|isolation valve|shutdown valve'),('BV',r'butterfly valve'),('LT-RADAR',r'radar level'),('LT',r'level (transmitter|sensor)'),('LS',r'level switch'),('LG',r'level gauge'),('PSV',r'pressure safety valve|pressure relief valve'),('PSE',r'rupture (disc|disk)'),('AI',r'analys[ez]er')]
+ ('FT-MAG',r'magnetic|electromagnetic|mag\s*flow'),('FT-US',r'ultrasonic.*flow|flow.*ultrasonic'),('FT-VORTEX',r'vortex'),('FT-CORIOLIS',r'coriolis'),('FT-DP',r'differential pressure.*flow|orifice.*flow'),('DPT',r'(?:differential|diff\.?)\s+pressure\s+(?:indicating\s+)?(?:transmitter|sensor)|pressure\s+differential\s+(?:indicating\s+)?transmitter|dp transmitter'),('PT',r'pressure (transmitter|sensor)'),('PG',r'pressure gauge'),('PS',r'pressure switch'),('TT',r'temperature transmitter'),('RTD',r'\brtd\b|resistance temperature'),('TE',r'temperature element|temperature sensor'),('TW',r'thermowell'),('TG',r'temperature gauge'),('TS',r'temperature switch'),('FT',r'flow (meter|transmitter)|flowmeter'),('FS',r'flow switch'),('CV',r'control valve|modulating valve'),('XV',r'on\s*off valve|isolation valve|shutdown valve'),('BV',r'butterfly valve'),('LT-RADAR',r'radar level'),('LT',r'level (transmitter|sensor)'),('LS',r'level switch'),('LG',r'level gauge'),('PSV',r'pressure safety valve|pressure relief valve'),('PSE',r'rupture (disc|disk)'),('AI',r'analys[ez]er')]
 def type_code(text):
  raw=s(text).upper()
- if raw in ('PDT','DP','DPIT'):return 'DPT'
+ if raw in ('PDT','PDIT','DP','DPIT'):return 'DPT'
  if raw in ('FCV','TCV','PCV','LCV'):return 'CV'
  if raw in TYPE_NAMES:return raw
  t=re.sub(r'[_\-]+',' ',s(text)).lower()
@@ -204,6 +206,11 @@ def sheet_type(ws,filename):
      code=type_code(c.value)
      if code:return code
  return type_code(Path(filename).stem)
+def template_class(t):
+ # An explicit, recognizable instrument code takes priority over a guessed
+ # spreadsheet title. Existing project registrations benefit without migration.
+ return type_code(t.get('match_code')) or type_code(t.get('type')) or type_code(t.get('key')) or t.get('autotype') or ''
+
 def template_choice(r,reg):
  code=row_code(r)
  candidates=[t for t in reg if not t['key'].startswith('_') and t['file']!='sample.xlsx']
@@ -211,13 +218,16 @@ def template_choice(r,reg):
  direct=[t for t in candidates if t.get('match_code') and norm(t['match_code']) in {norm(get(r,'DeviceType','Device Type','Instrument Code')),norm(get(r,'InstrumentType','Device Desc','Instrument Description'))}]
  if len(direct)==1:return direct[0],''
  if len(direct)>1:return None,'Multiple explicitly matched templates'
- exact=[t for t in candidates if (t.get('autotype') or type_code(t.get('type')) or type_code(t['key']))==code and code]
+ explicit=[t for t in candidates if t.get('match_code') and code and type_code(t['match_code'])==code]
+ if len(explicit)==1:return explicit[0],''
+ if len(explicit)>1:return None,'Multiple explicitly matched templates for '+code
+ exact=[t for t in candidates if template_class(t)==code and code]
  if len(exact)==1:return exact[0],''
  if len(exact)>1:return None,'Multiple templates for '+code
  # One compatible family is allowed; different subtypes remain ambiguous.
  family=code.split('-')[0]
- fam=[t for t in candidates if family and (t.get('autotype') or type_code(t.get('type')) or type_code(t['key'])).split('-')[0]==family]
- if len(fam)==1 and ('-' not in code or (fam[0].get('autotype') or type_code(fam[0].get('type')) or type_code(fam[0]['key']))==family):return fam[0],''
+ fam=[t for t in candidates if family and template_class(t).split('-')[0]==family]
+ if len(fam)==1 and ('-' not in code or template_class(fam[0])==family):return fam[0],''
  if len(fam)>1:return None,'Multiple compatible templates for '+code
  return None,'No matching uploaded template for '+(code or s(get(r,'DeviceType','Device Type','InstrumentType')) or 'unknown type')
 def auto_allocate(st,mode='document'):
@@ -250,7 +260,7 @@ def register_templates(st,w,name,kind,sheet,original_filename,scope='',type_name
   st['custom_templates']=True
  rows=[]
  for title in titles:
-  ws=w[title];r=role or sheet_role(title)
+  ws=w[title];r=role or ('' if kind=='templates' and scope and sheet else sheet_role(title))
   if kind=='templates' and not sheet and not r and norm(title) in ('instrumentindex','processdatasheet','fieldmapping','templateregistry','templatemap','multitaglist','additionalparameters','schedulefields','control','validationreport','datasheetindex'):continue
   code='' if r else sheet_type(ws,original_filename if len(titles)==1 else '')
   # A generic single worksheet with an unambiguous one-type index is allowed.
@@ -258,6 +268,7 @@ def register_templates(st,w,name,kind,sheet,original_filename,scope='',type_name
   if not code and not r and len(titles)==1 and st.get('custom_index') and len(index_types)==1:code=next(iter(index_types))
   if not r and not code and len(titles)>1:continue
   target=s(scope).upper()
+  if not r and target:code=type_code(target) or type_code(type_name) or code
   if r and r!='_COVER' and not target and kind=='templates':
    detected=type_code(title)
    if detected:target=detected
@@ -377,7 +388,7 @@ def scan_template(ws,t,headers,manual_mappings):
   refs=[];ref_errors=[]
   for row in ws.iter_rows(min_row=1,max_row=min(ws.max_row,350),min_col=1,max_col=min(ws.max_column,120)):
    real=[c for c in row if not isinstance(c,MergedCell) and c.value is not None]
-   targets=[c for c in real if re.fullmatch(r'(?:refer(?: to)?|see)\s+(?:the\s+)?(?:tag\s+list(?:ing)?|annexure|annexture)',s(c.value),re.I)]
+   targets=[c for c in real if re.fullmatch(r'(?:refer(?: to)?|see)\s+(?:the\s+)?(?:tag\s+list(?:ing)?|index\s+sheet|instrument\s+index|annexure|annexture)',s(c.value),re.I)]
    if not targets:continue
    labels=[]
    for c in real:
@@ -385,9 +396,18 @@ def scan_template(ws,t,headers,manual_mappings):
     name,unit=canonical(c.value)
     if norm(name) in LOOKUP or any(canonical_key(c.value)==canonical_key(h) for h in headers):labels.append((c,name))
    # Pair parallel fields only if unambiguous; don't assign values to existing literals.
-   if len(labels)!=len(targets):
+   pairs=list(zip(labels,targets)) if len(labels)==len(targets) else []
+   if not pairs and labels:
+    # Parallel native datasheet fields: labels on the left, value cells on
+    # the right (e.g. Equipment Number / Drawing Number, N/A / See Index Sheet).
+    # Only pair when all slots can be accounted for in order.
+    last_label=labels[-1][0].column
+    slots=[c for c in real if last_label<c.column<=targets[-1].column]
+    if len(slots)==len(labels):
+     pairs=[(lab,cell) for lab,cell in zip(labels,slots) if cell in targets]
+   if len(pairs)!=len(targets):
     report.append(dict(template=t['key'],cell=','.join(c.coordinate for c in targets),field='Refer tag list',source='Could not identify unambiguous matching label(s)',status='Unresolved',method='Reference label'));continue
-   for (lc,label),target in zip(labels,targets):
+   for (lc,label),target in pairs:
     text=s(lc.value);declared=canonical(text)[1]
     if not declared:
      units=[UNIT_ALIASES.get(norm(c.value),'') for c in real if lc.column<c.column<target.column]
@@ -437,6 +457,13 @@ def automatic(st,root,reallocate=False,mode='document'):
   try:
    if t['file'] not in cache:cache[t['file']]=workbook(root/t['file'])
    ws=cache[t['file']][t['sheet']];t['format_notices']=format_notices(root/t['file'])
+   if not t['key'].startswith('_'):
+    explicit_class=type_code(t.get('match_code')) or (type_code(t.get('type')) if t.get('match_code') else '')
+    detected=sheet_type(ws,t.get('original_filename',''))
+    if explicit_class:t['autotype']=explicit_class
+    elif detected=='DPT' and t.get('autotype') in ('PT',''):
+     t['autotype']='DPT'
+     if type_code(t.get('type')) in ('PT',''):t['type']=TYPE_NAMES['DPT']
    # Resolve generic one-type sheet after index is uploaded.
    if not t['key'].startswith('_') and not t.get('autotype'):
     codes={row_code(r) for r in st['index'] if row_code(r)}

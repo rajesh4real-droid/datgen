@@ -1,3 +1,7 @@
+# DatGen V5 — Master template library edition
+
+**Start with QUICK_START_V5.md**. V5 extends the existing V4 project workflow and retains the V4.1 database diagnostics and V4.2 differential-pressure template matching fixes. The original V4 workflow reference below remains applicable; use the V5 quick-start for the current deployment and master-library functions.
+
 # Instrument Datasheet Generator V4 — Projects & Instrument Type Packages
 
 This is the upgrade to V3 for the existing Render Docker service. It retains the original Excel-oriented workflow while adding persistent, project-scoped data and independently assigned instrument templates. It uses your own editable Excel layouts. The sample project is synthetic.
