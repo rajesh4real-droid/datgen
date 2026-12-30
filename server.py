@@ -1,12 +1,24 @@
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from threading import RLock
 import json, shutil, uuid, zipfile, os, time, base64, hmac
 from urllib.parse import urlsplit
 from engine import *
-BASE=Path(__file__).resolve().parent; DATA=Path(os.environ.get('DATASHEET_DATA',str(BASE/'workspace'))).resolve();DATA.mkdir(parents=True,exist_ok=True);FILES=DATA/'sources';FILES.mkdir(exist_ok=True);STATE=DATA/'project.json';OUT=DATA/'generated';OUT.mkdir(exist_ok=True)
+from automap import automatic, read_index, register_templates, auto_allocate
+from storage import Store, Missing, Conflict
+BASE=Path(__file__).resolve().parent
+DATA=Path(os.environ.get('DATASHEET_DATA',str(BASE/'workspace'))).resolve();DATA.mkdir(parents=True,exist_ok=True)
+DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
+store=Store(DATA,DATABASE_URL)
+MAX_FILE=35*1024*1024;MAX_ARCHIVE=65*1024*1024
+def storage_ready():
+ if os.environ.get('RENDER') and not DATABASE_URL:
+  raise HTTPException(503,'Configure DATABASE_URL in Render Environment. Persistent storage is required; local temporary storage is not used on Render.')
+ try:store.init()
+ except Exception:raise HTTPException(503,'Persistent database unavailable. Check DATABASE_URL and database status. No data was written.')
 app=FastAPI(title='Instrument Datasheet Generator',docs_url=None,redoc_url=None,openapi_url=None);lock=RLock()
 USER=os.environ.get('APP_USERNAME','').strip()
 PASSWORD=os.environ.get('APP_PASSWORD','')
@@ -32,7 +44,7 @@ async def protect(request:Request, call_next):
   if not origin and request.headers.get('sec-fetch-site')!='same-origin':
    return JSONResponse({'detail':'Missing same-origin request header'},status_code=403)
   try:
-   if int(request.headers.get('content-length','0'))>36*1024*1024:return JSONResponse({'detail':'Request exceeds size limit'},status_code=413)
+   if int(request.headers.get('content-length','0'))>(MAX_ARCHIVE+1024*1024 if request.url.path=='/api/projects/restore' else 36*1024*1024):return JSONResponse({'detail':'Request exceeds size limit'},status_code=413)
   except ValueError:return JSONResponse({'detail':'Invalid request size'},status_code=400)
  response=await call_next(request)
  response.headers['Cache-Control']='no-store'
@@ -40,9 +52,52 @@ async def protect(request:Request, call_next):
  response.headers['X-Frame-Options']='DENY'
  response.headers['Referrer-Policy']='no-referrer'
  return response
-def source_path(name):
- if not isinstance(name,str) or name!=Path(name).name or Path(name).suffix.lower() not in ('.xlsx','.xlsm') or not (FILES/name).is_file():raise ValueError('Invalid or unavailable template file')
- return FILES/name
+class Workspace:
+ def __init__(self,pid):
+  if not re.fullmatch(r'[a-f0-9]{32}',pid):raise HTTPException(404,'Invalid project')
+  self.pid=pid;self.root=DATA/'cache'/pid;self.files=self.root/'sources';self.files.mkdir(parents=True,exist_ok=True)
+ def hydrate(self,st):
+  names={t['file'] for t in st.get('registry',[])}
+  for n in names:self.source(n)
+  return st
+ def source(self,name):
+  if not isinstance(name,str) or name!=Path(name).name or Path(name).suffix.lower() not in ('.xlsx','.xlsm'):raise ValueError('Invalid template file')
+  # Cache is disposable; source keys are immutable per project. DB is authoritative.
+  p=self.files/name
+  if not p.is_file():
+   data=store.blob(self.pid,'source',name);tmp=p.with_suffix(p.suffix+'.tmp');tmp.write_bytes(data);tmp.replace(p)
+  return p
+ def state(self):
+  st=store.get(self.pid)
+  for k,v in {'reference':True,'notes':True,'divider':True,'notes_text':'','annex_fields':''}.items():st['options'].setdefault(k,v)
+  st.setdefault('type_options',{})
+  return st
+ def check(self,st,pending=None):
+  check(st)
+  current=store.get(self.pid)
+  if current['_archived']:raise Conflict('Archived projects are read-only. Restore the project first.')
+  if st.get('_version')!=current['_version']:raise Conflict('Project changed in another tab. Reopen it before saving.')
+  available={r['name'] for r in store.names(self.pid,'source')}
+  for t in st['registry']:
+   if t['file']!=pending:
+    if t['file'] not in available:raise ValueError('Template file is not available in this project: '+t['file'])
+    self.source(t['file'])
+  return st
+ def save(self,st,blobs=()):return store.save(self.pid,st,blobs)
+def workspace(pid:str):
+ storage_ready()
+ w=Workspace(pid)
+ try:store.get(pid)
+ except Missing:raise HTTPException(404,'Project not found')
+ except Exception:raise HTTPException(503,'Persistent database unavailable. Check connection and database status.')
+ return w
+def scoped_url(pid,path):return '/api/p/'+pid+'/'+path
+def fail(e):
+ if isinstance(e,HTTPException):raise e
+ if isinstance(e,Conflict):raise HTTPException(409,str(e))
+ if isinstance(e,Missing):raise HTTPException(404,str(e))
+ if type(e).__module__.startswith(('psycopg','sqlite3')):raise HTTPException(503,'Persistent database operation failed. Check connection and storage capacity, then reopen the project.')
+ raise HTTPException(400,str(e))
 def inspect_zip(b):
  from io import BytesIO
  with zipfile.ZipFile(BytesIO(b)) as z:
@@ -50,47 +105,139 @@ def inspect_zip(b):
   if len(entries)>2500 or sum(x.file_size for x in entries)>120*1024*1024:raise ValueError('Excel workbook exceeds expanded size limit')
   if any(x.flag_bits & 1 for x in entries):raise ValueError('Encrypted workbook not supported')
 
-def save(st):
- p=STATE.with_suffix('.tmp');p.write_text(json.dumps(st,indent=2,default=str),encoding='utf-8');p.replace(STATE)
-def state():
- if not STATE.exists():save(sample(FILES))
- return json.loads(STATE.read_text(encoding='utf-8'))
 def check(st):
+ if not isinstance(st,dict) or not isinstance(st.get('project'),dict) or not isinstance(st.get('options'),dict):raise ValueError('Invalid project state')
  st['options']['output']=''
  for key in ('index','process','parameters','allocations','mappings','registry'):
-  if not isinstance(st.get(key),list) or len(st[key])>3000:raise ValueError('Demo supports up to 3000 rows per data list')
- if len(st['allocations'])>500:raise ValueError('Free demo supports up to 500 allocated tags per run')
+  if not isinstance(st.get(key),list) or len(st[key])>15000:raise ValueError('Maximum 15,000 rows per data list')
+ keys=set()
  for t in st['registry']:
-  source_path(t['file'])
+  key=s(t.get('key')).upper()
+  if not key or key in keys:raise ValueError('Duplicate or empty template key: '+key)
+  keys.add(key)
+  n=t.get('file')
+  if not isinstance(n,str) or n!=Path(n).name or Path(n).suffix.lower() not in ('.xlsx','.xlsm'):raise ValueError('Invalid template file')
   if not 1<=int(t['capacity'])<=1000:raise ValueError('Capacity must be 1–1000')
+  if t.get('layout') not in ('Common','Rows','Positions','Static'):raise ValueError('Invalid template layout')
  for k in ['tagcap','itemcap','firstpage']:
   if not 1<=int(st['options'][k])<=1000:raise ValueError(k+' must be 1–1000')
  if not st['options']['formats'] or not set(st['options']['formats'])<= {'xlsx','pdf'}:raise ValueError('Select Excel or PDF output')
+ if st['options'].get('mode') not in ('both','individual','combined'):raise ValueError('Invalid generation type')
+ for key,o in st.get('type_options',{}).items():
+  if not isinstance(o,dict) or set(o)-{'notes_text','annex_fields','tagcap','itemcap'}:raise ValueError('Invalid instrument-specific settings')
+  for k in ('tagcap','itemcap'):
+   if k in o and not 1<=int(o[k])<=1000:raise ValueError('Invalid type page capacity')
  return st
-@app.get('/api/state')
-def getstate():return state()
-@app.post('/api/state')
-def putstate(st:dict):
+def new_state(body):
+ with tempfile.TemporaryDirectory() as td:
+  root=Path(td);st=sample(root);blobs=[]
+  if body.get('demo'):blobs=[('source','sample.xlsx',(root/'sample.xlsx').read_bytes(),{})]
+  else:
+   for k in ('index','process','parameters','allocations','registry','mappings'):st[k]=[]
+   st['files']={};st['project']={k:'' for k in st['project']};st['project'].update(Rev='0',IssueStatus='FOR REVIEW')
+   st['options']['formats']=['xlsx'];st['custom_index']=False;st['custom_templates']=False
+  if body.get('name'):st['project']['ProjectName']=str(body['name'])[:250]
+  if body.get('number'):st['project']['ProjNoCfg']=str(body['number'])[:120]
+  if body.get('client'):st['project']['ClientNameCfg']=str(body['client'])[:250]
+  st['type_options']={}
+  if not s(st['project'].get('ProjectName')):raise ValueError('Enter a project name')
+  return check(st),blobs
+@app.get('/api/projects')
+def projects():
+ storage_ready()
+ try:return {'projects':store.list(),'storage':store.mode}
+ except Exception as e:fail(e)
+@app.post('/api/projects')
+def create_project(body:dict):
+ storage_ready()
  try:
-  with lock:save(check(st))
+  st,blobs=new_state(body);pid=store.create(st,blobs);return {'id':pid}
+ except Exception as e:fail(e)
+@app.post('/api/projects/{pid}/archive')
+def archive_project(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:store.archive(ctx.pid,body.get('archived',True))
   return {'ok':True}
- except Exception as e:raise HTTPException(400,str(e))
-@app.get('/api/sample-file/{kind}')
-def sample_file(kind:str):
- st=sample(FILES);p=DATA/('sample_'+safe(kind)+'.xlsx')
- if kind=='templates':return FileResponse(FILES/'sample.xlsx',filename='Sample_Templates.xlsx')
+ except Exception as e:fail(e)
+@app.post('/api/projects/{pid}/duplicate')
+def duplicate_project(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  st=ctx.state();only=bool(body.get('templates_only'))
+  name=s(body.get('name'))
+  if not name:raise ValueError('Enter the new project name')
+  if only:
+   st['index']=[];st['allocations']=[];st['process']=[];st['parameters']=[];st['overrides']={};st['index_info']={};st['custom_index']=False;st['explicit_allocations']=False;st['files']={};st['custom_templates']=bool(st['registry']);st['auto_report']=[]
+   was_sample=any(t['file']=='sample.xlsx' for t in st['registry']);st['registry']=[t for t in st['registry'] if t['file']!='sample.xlsx'];st['mappings']=[] if was_sample else st['mappings'];st['project']={k:'' for k in st['project']};st['project'].update(Rev='0',IssueStatus='FOR REVIEW')
+  st['project'].update(ProjectName=name,ProjNoCfg=s(body.get('number')) or st['project'].get('ProjNoCfg',''))
+  if 'client' in body:st['project']['ClientNameCfg']=s(body['client'])
+  return {'id':store.copy(ctx.pid,check(st),only)}
+ except Exception as e:fail(e)
+@app.get('/api/projects/{pid}/backup')
+def backup_project(ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   st=ctx.state();tmp=Path(tempfile.mkdtemp(prefix='dsbackup-'));path=tmp/'Project_Backup.zip'
+   try:
+    listing=[(k,r) for k in ('source','run') for r in store.names(ctx.pid,k)]
+    if sum(r['size'] for _,r in listing)>MAX_ARCHIVE:raise ValueError('Project backup exceeds 65 MB. Download and remove old generated runs first.')
+    with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+     z.writestr('manifest.json',json.dumps({'format':'datagen-project-v4','state':st,'files':[{'kind':k,**r} for k,r in listing]},default=str))
+     for k,r in listing:z.writestr(k+'/'+r['name'],store.blob(ctx.pid,k,r['name']))
+    if path.stat().st_size>MAX_ARCHIVE:raise ValueError('Backup exceeds 65 MB.')
+    return FileResponse(path,filename=safe(st['project'].get('ProjectName'))+'_Backup.zip',background=BackgroundTask(shutil.rmtree,tmp,ignore_errors=True))
+   except:shutil.rmtree(tmp,ignore_errors=True);raise
+ except Exception as e:fail(e)
+@app.post('/api/projects/restore')
+async def restore_project(file:UploadFile=File(...)):
+ storage_ready()
+ try:
+  b=await file.read(MAX_ARCHIVE+1)
+  if len(b)>MAX_ARCHIVE:raise ValueError('Backup exceeds 65 MB')
+  with zipfile.ZipFile(BytesIO(b)) as z:
+   infos=z.infolist()
+   if len(infos)>1500 or sum(x.file_size for x in infos)>MAX_ARCHIVE+10*1024*1024 or len(set(z.namelist()))!=len(infos):raise ValueError('Invalid or oversized backup')
+   manifest=json.loads(z.read('manifest.json'));st=manifest['state']
+   if manifest['format']!='datagen-project-v4':raise ValueError('Select a V4 project backup')
+   check(st);st['project']['ProjectName']=s(st['project'].get('ProjectName'))+' (restored)';blobs=[];source_names=set()
+   for r in manifest['files']:
+    k,n=r['kind'],r['name']
+    if k not in ('source','run') or not isinstance(n,str) or n!=Path(n).name or chr(92) in n:raise ValueError('Invalid backup file entry')
+    data=z.read(k+'/'+n)
+    if k=='source':
+     if len(data)>MAX_FILE or Path(n).suffix.lower() not in ('.xlsx','.xlsm'):raise ValueError('Invalid source workbook')
+     inspect_zip(data);source_names.add(n)
+    else:
+     if not re.fullmatch(r'[0-9-]+[a-f0-9]{6}\.zip',n) or len(data)>MAX_ARCHIVE or not zipfile.is_zipfile(BytesIO(data)):raise ValueError('Invalid generated archive')
+    blobs.append((k,n,data,r.get('meta',{})))
+   if not {t['file'] for t in st['registry']}<=source_names:raise ValueError('Backup is missing template files')
+   return {'id':store.create(st,blobs)}
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/state')
+def getstate(ctx:Workspace=Depends(workspace)):return ctx.state()
+@app.post('/api/p/{pid}/state')
+def putstate(st:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:ctx.save(ctx.check(st))
+  return {'ok':True,'_version':st['_version']}
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/sample-file/{kind}')
+def sample_file(kind:str,ctx:Workspace=Depends(workspace)):
+ tmp=Path(tempfile.mkdtemp(prefix='dssample-'));st=sample(tmp);p=tmp/('sample_'+safe(kind)+'.xlsx')
+ if kind=='templates':return FileResponse(tmp/'sample.xlsx',filename='Sample_Templates.xlsx',background=BackgroundTask(shutil.rmtree,tmp,ignore_errors=True))
  if kind=='mapping':rr=st['mappings']
  elif kind=='parameters':rr=[{'TagNo':'PT-101','DocumentNo':'','InstrumentType':'','Parameter':'RangeHigh','Value':150}]
  elif kind in ['index','allocations']:rr=st[kind]
  else:raise HTTPException(404,'Unknown sample')
- keys=list(rr[0]);tabfile(p,keys,[[r.get(k,'') for k in keys] for r in rr]);return FileResponse(p,filename=p.name)
-@app.post('/api/reset')
-def reset():
- with lock:st=sample(FILES);save(st);return st
-@app.post('/api/legacy')
+ keys=list(rr[0]);tabfile(p,keys,[[r.get(k,'') for k in keys] for r in rr]);return FileResponse(p,filename=p.name,background=BackgroundTask(shutil.rmtree,tmp,ignore_errors=True))
+@app.post('/api/p/{pid}/reset')
+def reset(body:dict,ctx:Workspace=Depends(workspace)):
+ with lock:
+  st,blobs=new_state({'demo':True});st['_version']=body.get('_version');ctx.check(st,pending='sample.xlsx');return ctx.save(st,blobs)
+@app.post('/api/p/{pid}/legacy')
 def legacy():raise HTTPException(404,'No private workbook is bundled. Upload an authorized test workbook instead.')
-@app.post('/api/import')
-async def imp(kind:str=Form(...),file:UploadFile=File(...),sheet:str=Form('')):
+@app.post('/api/p/{pid}/import')
+async def imp(kind:str=Form(...),file:UploadFile=File(...),sheet:str=Form(''),scope:str=Form(''),type_name:str=Form(''),version:int=Form(...),ctx:Workspace=Depends(workspace)):
+ p=None
  try:
   b=await file.read(35*1024*1024+1)
   if len(b)>35*1024*1024:raise ValueError('File exceeds 35 MB limit')
@@ -98,36 +245,73 @@ async def imp(kind:str=Form(...),file:UploadFile=File(...),sheet:str=Form('')):
   if ext not in ['.xlsx','.xlsm']:raise ValueError('Upload an Excel .xlsx or .xlsm file')
   inspect_zip(b)
   with lock:
-   st=state();name=uuid.uuid4().hex[:8]+'_'+safe(file.filename);p=FILES/name;p.write_bytes(b);w=workbook(p,True)
-   if kind=='legacy':st=import_legacy(p,FILES)
-   elif kind in ['templates','cover','taglist','items']:
-    reg=st['registry'];role={'cover':'_COVER','taglist':'_TAG_LIST','items':'_ITEMS'}.get(kind);titles=[sheet] if sheet else w.sheetnames if kind=='templates' else [w.sheetnames[0]]
-    for i,title in enumerate(titles):
-     ws=w[title];key=role or title;existing=next((r for r in reg if r['key']==key),{});row=dict(key=key,type=existing.get('type',''),file=name,sheet=title,layout='Static' if kind=='cover' else 'Rows' if kind in ['taglist','items'] else 'Common',capacity=1,start=10,block=1,required='',itemfields='',cells={},defaults={},printmode='Template');reg[:]=[r for r in reg if r['key']!=key];reg.append(row)
-   elif kind=='mapping':st['mappings']=[{'token':get(r,'Token'),'source':get(r,'Source','SourceColumn'),'origin':get(r,'Origin') or 'Auto','formula':get(r,'Formula','FormulaTemplate')} for r in records(w[sheet or w.sheetnames[0]])]
-   elif kind in ['index','process','parameters','allocations']:
+   st=ctx.state()
+   if st['_version']!=version:raise Conflict('Project changed. Reopen it before importing.')
+   ctx.check(st);name=uuid.uuid4().hex+'_'+safe(Path(file.filename).stem)[:90]+ext;p=ctx.files/name;p.write_bytes(b);w=workbook(p,True)
+   if kind=='legacy':
+    st=import_legacy(p,ctx.files);st['_version']=version;st['custom_index']=True;st['explicit_allocations']=True;st['custom_templates']=True
+   elif kind in ['templates','cover','taglist','items','notes','divider']:
+    # Reuse the approved mappings and registry in the supplied complete legacy generator.
+    legacy_sheets={'Instrument_Index','Process_Datasheet','Additional_Parameters','Multi_Tag_List','Field_Mapping','Template_Map','Template_Registry','Schedule_Fields','Control'}
+    if kind=='templates' and not sheet and legacy_sheets<=set(w.sheetnames):
+     old=import_legacy(p,ctx.files);st['registry']=old['registry'];st['mappings']=old['mappings'];st['labels']=old['labels'];st['legacy']=True;st['custom_templates']=True
+    else:register_templates(st,w,name,kind,sheet,file.filename,scope,type_name)
+    if kind in ('cover','notes','divider','items','taglist'):st['options']['tags' if kind=='taglist' else kind]=True
+    automatic(st,ctx.files,reallocate=not st.get('explicit_allocations'))
+   elif kind=='mapping':
+    st['mappings']=[{'token':get(r,'Token'),'source':get(r,'Source','SourceColumn'),'origin':get(r,'Origin') or 'Auto','formula':get(r,'Formula','FormulaTemplate'),'scope':get(r,'Scope','TemplateKey')} for r in records(w[sheet or w.sheetnames[0]])]
+    automatic(st,ctx.files)
+   elif kind=='index':
+    rr,info=read_index(w,sheet);st['index']=rr;st['index_info']=info
+    if not st.get('custom_index'):
+     st['allocations']=[];was_sample=any(r['file']=='sample.xlsx' for r in st['registry']);st['registry']=[r for r in st['registry'] if r['file']!='sample.xlsx'];st['mappings']=[] if was_sample else st['mappings'];st['explicit_allocations']=False
+     for k,v in {'ProjectName':'Sample EPCC Project','ProjNoCfg':'PRJ-001','ClientNameCfg':'Sample client','PackageNo':'INST-DS-PKG-001'}.items():
+      if st['project'].get(k)==v:st['project'][k]=''
+     for k in ('allocations','templates'):
+      if st['files'].get(k) in ('sample.xlsx','Sample Multi-Tag List'):st['files'].pop(k,None)
+    st['custom_index']=True
+    automatic(st,ctx.files,reallocate=True)
+   elif kind in ['process','parameters','allocations']:
     rr=records(w[sheet or w.sheetnames[0]]);st[kind]=[allocation(r) for r in rr] if kind=='allocations' else rr
+    if kind=='allocations':st['explicit_allocations']=True
+    automatic(st,ctx.files)
    else:raise ValueError('Unknown import type')
-   st['files'][kind]=file.filename;save(check(st));return st
- except Exception as e:raise HTTPException(400,str(e))
-@app.post('/api/validate')
-def validate(body:dict):
+   st['files'][kind+('@'+scope.upper() if scope else '')]=file.filename;ctx.check(st,pending=name);return ctx.save(st,[('source',name,b,{'original':file.filename,'kind':kind,'scope':scope})])
+ except Exception as e:
+  if p is not None:p.unlink(missing_ok=True)
+  fail(e)
+@app.post('/api/p/{pid}/auto-map')
+def auto_map(body:dict,ctx:Workspace=Depends(workspace)):
  try:
   with lock:
-   st=check(body['state']);save(st);g,i=plan(st,FILES,body.get('selected'));return {'issues':i,'groups':[{k:v[k] for k in ['doc','type','rev','key','rows','items','itemfields'] if k in v} for v in g.values()]}
- except Exception as e:raise HTTPException(400,str(e))
-@app.post('/api/template-info')
-def template_info(t:dict):
- try:
-  ws=workbook(source_path(t['file']))[t['sheet']];return {'tokens':sorted(tokens(ws)),'cells':[{'cell':c.coordinate,'value':s(c.value)} for row in ws for c in row if c.value is not None][:350],'rows':ws.max_row,'columns':ws.max_column}
- except Exception as e:raise HTTPException(400,str(e))
-@app.post('/api/preview')
-def preview(body:dict):
+   st=ctx.check(body['state']);automatic(st,ctx.files,reallocate=False);ctx.save(ctx.check(st));return st
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/auto-allocate')
+def auto_group(body:dict,ctx:Workspace=Depends(workspace)):
  try:
   with lock:
-   st=check(body['state']);save(st);groups,issues=plan(st,FILES,[body['doc']])
+   st=ctx.check(body['state'])
+   if not st.get('custom_index'):raise ValueError('Upload your own Instrument Index first, or use the demo allocation list.')
+   st['explicit_allocations']=False;st['allocations']=auto_allocate(st,body.get('mode','document'));ctx.save(ctx.check(st));return st
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/validate')
+def validate(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   st=ctx.check(body['state']);g,i=plan(st,ctx.files,body.get('selected'));ctx.save(st);return {'_version':st['_version'],'issues':i,'groups':[{k:v[k] for k in ['doc','type','rev','key','rows','items','itemfields','annexfields'] if k in v} for v in g.values()]}
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/template-info')
+def template_info(t:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  ws=workbook(ctx.source(t['file']))[t['sheet']];return {'tokens':sorted(tokens(ws)),'cells':[{'cell':c.coordinate,'value':s(c.value)} for row in ws for c in row if c.value is not None][:350],'rows':ws.max_row,'columns':ws.max_column}
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/preview')
+def preview(body:dict,ctx:Workspace=Depends(workspace)):
+ try:
+  with lock:
+   st=ctx.check(body['state']);groups,issues=plan(st,ctx.files,[body['doc']])
    if any(i['level']=='Error' for i in issues):raise ValueError('Resolve validation errors before preview.')
-   w=build_doc(groups[body['doc']],st,FILES,{});number(w,int(st['options']['firstpage']),len(w.worksheets))
+   w=build_doc(groups[body['doc']],st,ctx.files,{});number(w,int(st['options']['firstpage']),len(w.worksheets))
    result=[]
    for ws in w:
     merged={};skip=set()
@@ -143,23 +327,51 @@ def preview(body:dict):
       row.append(dict(value=s(c.value),span=merged.get((r,n),[1,1]),bold=font.bold,fg='#'+fc.rgb[-6:] if fc and fc.type=='rgb' else '',bg='#'+bg.rgb[-6:] if c.fill.patternType=='solid' and bg.type=='rgb' else '',align=c.alignment.horizontal or 'left'))
      rows.append(row)
     result.append({'name':ws.title,'rows':rows})
-   return {'sheets':result}
- except Exception as e:raise HTTPException(400,str(e))
-@app.post('/api/generate')
-def gen(body:dict):
+   ctx.save(st);return {'_version':st['_version'],'sheets':result}
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/generate')
+def gen(body:dict,ctx:Workspace=Depends(workspace)):
  try:
   with lock:
-   st=check(body['state']);save(st);run=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6];dest=OUT/run/'Instrument Datasheets';idx=generate(st,FILES,dest,body.get('selected'),body.get('preview',False));archive=shutil.make_archive(str(OUT/run/'Instrument_Datasheets'),'zip',dest.parent,dest.name)
-   return {'run':run,'index':idx,'url':'/api/download/'+run,'files':[str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file()]}
- except Exception as e:raise HTTPException(400,str(e))
-@app.get('/api/download/{run}')
-def download(run:str):
+   st=ctx.check(body['state']);selection=body.get('selected');count=sum(1 for r in st['allocations'] if (selection is None or r.get('DocumentNo') in selection) and str(r.get('Generate','Yes')).lower() not in ('no','false','0'))
+   if count>500:raise ValueError('Up to 500 allocated tags per generation. Select smaller document groups.')
+   run=time.strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:6]
+   with tempfile.TemporaryDirectory(prefix='dsgen-') as td:
+    dest=Path(td)/'Instrument Datasheets';idx=generate(st,ctx.files,dest,selection,body.get('preview',False));archive=Path(shutil.make_archive(str(Path(td)/'Instrument_Datasheets'),'zip',dest.parent,dest.name))
+    if archive.stat().st_size>MAX_ARCHIVE:raise ValueError('Generated package exceeds 65 MB. Select fewer datasheets.')
+    files=[str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file()]
+    meta={'revision':st['project'].get('Rev',''),'documents':len(idx),'files':files,'project_version':st['_version'],'created':datetime.now().isoformat()}
+    ctx.save(st,[('run',run+'.zip',archive.read_bytes(),meta)])
+    return {'_version':st['_version'],'run':run,'index':idx,'url':scoped_url(ctx.pid,'download/'+run),'files':files}
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/download/{run}')
+def download(run:str,ctx:Workspace=Depends(workspace)):
  if not re.fullmatch(r'[0-9-]+[a-f0-9]{6}',run):raise HTTPException(404,'Invalid run')
- p=OUT/run/'Instrument_Datasheets.zip'
- if not p.is_file():raise HTTPException(404,'Output unavailable')
- return FileResponse(p,filename='Instrument_Datasheets_'+run+'.zip')
-@app.get('/api/history')
-def history():return [{'run':p.parent.name,'url':'/api/download/'+p.parent.name} for p in sorted(OUT.glob('*/Instrument_Datasheets.zip'),reverse=True)]
+ try:return Response(store.blob(ctx.pid,'run',run+'.zip'),media_type='application/zip',headers={'Content-Disposition':'attachment; filename="Instrument_Datasheets_'+run+'.zip"'})
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/sources')
+def sources(ctx:Workspace=Depends(workspace)):
+ try:return [{'name':r['name'],'size':r['size'],**r['meta']} for r in store.names(ctx.pid,'source')]
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/source/{name}')
+def download_source(name:str,ctx:Workspace=Depends(workspace)):
+ try:
+  if name!=Path(name).name or Path(name).suffix.lower() not in ('.xlsx','.xlsm'):raise ValueError('Invalid source file')
+  result=store.blob(ctx.pid,'source',name)
+  from urllib.parse import quote
+  return Response(result,media_type='application/octet-stream',headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name)})
+ except Exception as e:fail(e)
+@app.get('/api/p/{pid}/history')
+def history(ctx:Workspace=Depends(workspace)):
+ try:return [{'run':r['name'][:-4],'url':scoped_url(ctx.pid,'download/'+r['name'][:-4]),'size':r['size'],**r['meta']} for r in store.names(ctx.pid,'run')]
+ except Exception as e:fail(e)
+@app.post('/api/p/{pid}/history/{run}/delete')
+def delete_run(run:str,ctx:Workspace=Depends(workspace)):
+ try:
+  if ctx.state()['_archived']:raise Conflict('Restore archived project first.')
+  if not re.fullmatch(r'[0-9-]+[a-f0-9]{6}',run):raise ValueError('Invalid run')
+  store.delete_run(ctx.pid,run+'.zip');return {'ok':True}
+ except Exception as e:fail(e)
 app.mount('/',StaticFiles(directory=BASE/'static',html=True),name='static')
 if __name__=='__main__':
  import uvicorn

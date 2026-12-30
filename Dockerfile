@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-cal
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 RUN useradd --create-home --uid 10001 appuser && mkdir -p /app/workspace && chown -R appuser:appuser /app
-COPY --chown=appuser:appuser server.py engine.py ./
+COPY --chown=appuser:appuser server.py engine.py automap.py storage.py ./
 COPY --chown=appuser:appuser static ./static
 USER appuser
 EXPOSE 10000
