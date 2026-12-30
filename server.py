@@ -5,20 +5,82 @@ from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from threading import RLock
 import json, shutil, uuid, zipfile, os, time, base64, hmac
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote, unquote
 from engine import *
 from automap import automatic, read_index, register_templates, auto_allocate
 from storage import Store, Missing, Conflict
 BASE=Path(__file__).resolve().parent
 DATA=Path(os.environ.get('DATASHEET_DATA',str(BASE/'workspace'))).resolve();DATA.mkdir(parents=True,exist_ok=True)
+# V4.1 database diagnostics. Both configuration methods are supported:
+# 1. DATABASE_URL with a correctly URL-encoded password.
+# 2. DATABASE_URL copied unchanged from Supabase (including the password
+#    placeholder), plus DATABASE_PASSWORD set to the actual raw password.
+# Never print the connection URI, password, or underlying exception text.
 DATABASE_URL=os.environ.get('DATABASE_URL','').strip()
-store=Store(DATA,DATABASE_URL)
+DATABASE_PASSWORD=os.environ.get('DATABASE_PASSWORD')
+DB_CONFIG_ERROR=''
+def database_connection_url(raw,password):
+ if not raw:return '', 'DB-01: DATABASE_URL is missing. Add the Supabase Session pooler connection string in Render.'
+ if raw.startswith(('"',"'")) or raw.endswith(('"',"'")):
+  return '', 'DB-02: Remove surrounding quotation marks from DATABASE_URL.'
+ placeholders=('[YOUR-DATABASE-PASSWORD]','[YOUR-PASSWORD]','[PASSWORD]')
+ match=next((x for x in placeholders if x in raw),None)
+ if match:
+  if not password:return '', 'DB-03: DATABASE_URL still contains a password placeholder. Add DATABASE_PASSWORD as a separate Render variable (actual database password, without URL encoding).'
+  raw=raw.replace(match,quote(password,safe=''),1)
+ elif password is not None:
+  return '', 'DB-04: DATABASE_PASSWORD is set, but DATABASE_URL has no password placeholder. Copy the original Session pooler URI with its placeholder, or remove DATABASE_PASSWORD when using a complete URI.'
+ try:
+  u=urlsplit(raw)
+  if u.scheme not in ('postgresql','postgres') or not u.hostname or not u.username or not u.password or not u.path or u.fragment:
+   return '', 'DB-05: DATABASE_URL is not a valid PostgreSQL connection URI. Copy it from Supabase Connect > Session pooler.'
+  _=u.port
+  if u.netloc.count('@')!=1 or re.search(r'%(?![0-9A-Fa-f]{2})',u.password):
+   return '', 'DB-06: Invalid password encoding in DATABASE_URL. Use the unchanged Supabase URI with its placeholder and a separate DATABASE_PASSWORD variable.'
+  if u.hostname.endswith('.pooler.supabase.com') and (u.port!=5432 or '.' not in u.username):
+   return '', 'DB-07: Use the Supabase Session pooler connection string (port 5432 and username containing the project reference).'
+ except (ValueError,UnicodeError):
+  return '', 'DB-05: Invalid DATABASE_URL format. Copy the original Session pooler URI from Supabase.'
+ return raw,''
+if DATABASE_URL:
+ CONNECTION_URL,DB_CONFIG_ERROR=database_connection_url(DATABASE_URL,DATABASE_PASSWORD)
+else:
+ CONNECTION_URL=''
+store=Store(DATA,CONNECTION_URL)
 MAX_FILE=35*1024*1024;MAX_ARCHIVE=65*1024*1024
+def classify_database_error(exc):
+ # Inspect locally but never echo exception strings; libpq/driver errors may
+ # include server details, URI parameters or credentials.
+ code=str(getattr(exc,'sqlstate','') or '')
+ msg=str(exc).lower()
+ if isinstance(exc,(ImportError,ModuleNotFoundError)) or 'no pq wrapper available' in msg:
+  return 'DB-08: PostgreSQL driver is missing. Verify requirements.txt includes psycopg[binary]>=3.2,<4, then rebuild and deploy.'
+ if code in ('28P01','28000') or 'password authentication failed' in msg or 'authentication failed' in msg or 'wrong password' in msg or 'invalid password' in msg:
+  return 'DB-09: PostgreSQL authentication failed. Check the actual Supabase DATABASE_PASSWORD, not the Render application password.'
+ if 'tenant or user not found' in msg or 'tenant/user' in msg or 'tenant not found' in msg or 'user not found' in msg:
+  return 'DB-10: Supabase pooler could not identify the project or user. Copy the complete Session pooler URI again from the correct project.'
+ if code=='42501' or 'permission denied' in msg or 'insufficient privilege' in msg or 'must be owner' in msg:
+  return 'DB-11: Database connected, but schema initialization lacks permission. Use the designated database owner account or a role permitted to create the private schema and tables.'
+ if code=='3D000' or ('database' in msg and 'does not exist' in msg):
+  return 'DB-12: Target database not found. Copy the complete Supabase Session pooler URI, including /postgres.'
+ if any(x in msg for x in ('timeout','timed out','could not translate host','name or service not known','nodename nor servname','network is unreachable','connection refused','temporary failure in name resolution','no route to host','could not connect to server')):
+  return 'DB-13: Database host is unreachable or timed out. Check Supabase project status, exact pooler host, port 5432, and database network restrictions.'
+ if 'ssl' in msg or 'certificate' in msg or 'tls' in msg:
+  return 'DB-14: Database TLS connection failed. Check the Supabase endpoint and PostgreSQL driver; TLS remains required.'
+ if code in ('53300','57P03','57P01') or any(x in msg for x in ('max client connections','too many connections','database is paused','connection slots','server is starting','database system is starting')):
+  return 'DB-15: Database is paused, busy or unavailable. Resume the Supabase project or retry after it becomes healthy.'
+ if 'invalid connection option' in msg or 'invalid percent' in msg or 'invalid uri' in msg or 'invalid dsn' in msg or 'missing "=" after' in msg:
+  return 'DB-16: PostgreSQL rejected the connection URI. Copy it again from Supabase and use a separate DATABASE_PASSWORD.'
+ return 'DB-17: Database connection or initialization failed. Check Supabase database status and current build. Contact support with this diagnostic code (no credentials).'
 def storage_ready():
  if os.environ.get('RENDER') and not DATABASE_URL:
-  raise HTTPException(503,'Configure DATABASE_URL in Render Environment. Persistent storage is required; local temporary storage is not used on Render.')
+  raise HTTPException(503,'DB-01: Configure DATABASE_URL in Render Environment. Persistent storage is required; local temporary storage is not used on Render.')
+ if DB_CONFIG_ERROR:raise HTTPException(503,DB_CONFIG_ERROR)
  try:store.init()
- except Exception:raise HTTPException(503,'Persistent database unavailable. Check DATABASE_URL and database status. No data was written.')
+ except Exception as e:
+  detail=classify_database_error(e)
+  print('Datagen database diagnostic: '+detail,flush=True)
+  raise HTTPException(503,detail+' No data was written.') from None
 app=FastAPI(title='Instrument Datasheet Generator',docs_url=None,redoc_url=None,openapi_url=None);lock=RLock()
 USER=os.environ.get('APP_USERNAME','').strip()
 PASSWORD=os.environ.get('APP_PASSWORD','')
